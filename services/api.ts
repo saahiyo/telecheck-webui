@@ -1,5 +1,7 @@
-import { LinkResult, StatsData, ContributorsResponse, MyProfileResponse, RateLimitInfo } from '../types';
+import { LinkResult, StatsData, ContributorsResponse, MyProfileResponse, RateLimitInfo, StoredLinkResponse, LeaderboardTimeframe } from '../types';
 import { normalizeMetadata } from '../utils/helpers';
+import { queryOptions } from '@tanstack/react-query';
+import { getQueryClient } from '../lib/queryClient';
 import {
   appendContributorIdentity,
   getContributorIdentity,
@@ -12,9 +14,6 @@ const BASE_URL =
   process.env.NEXT_PUBLIC_TELECHECK_API_URL?.replace(/\/$/, '') ||
   'https://telecheck.vercel.app';
 
-// Simple in-memory cache with sessionStorage synchronization
-const cache = new Map<string, { data: any; timestamp: number }>();
-const CACHE_TTL = 1000 * 60 * 2; // 2 minutes
 const ASYNC_JOB_INITIAL_POLL_MS = 500;
 const ASYNC_JOB_MAX_POLL_MS = 1500;
 const ASYNC_JOB_POLL_BACKOFF_MS = 250;
@@ -23,79 +22,51 @@ const ASYNC_JOB_TIMEOUT_MS = 10 * 60 * 1000;
 
 const isBrowser = typeof window !== 'undefined';
 
-export function getCached<T>(key: string): T | null {
-  if (isBrowser) {
-    try {
-      const raw = sessionStorage.getItem(`telecheck_cache:${key}`);
-      if (raw) {
-        const { data, timestamp } = JSON.parse(raw);
-        if (Date.now() - timestamp < CACHE_TTL) {
-          return data as T;
-        }
-      }
-    } catch {
-      // Ignore sessionStorage read errors and fall back to memory
-    }
-  }
+// ── Query cache (TanStack Query) ──
+export type CacheScope = 'links' | 'contributors' | 'profile' | 'stats' | 'tags';
 
-  const entry = cache.get(key);
-  if (entry && Date.now() - entry.timestamp < CACHE_TTL) {
-    return entry.data as T;
-  }
-  return null;
-}
+export type SavedLinksParams = {
+  limit: number;
+  offset: number;
+  platform: string;
+  search: string;
+  user: string;
+  sortBy: 'checked_at' | 'id' | 'created_at';
+  sortOrder: 'asc' | 'desc';
+};
 
-function setCache(key: string, data: any) {
-  const timestamp = Date.now();
-  cache.set(key, { data, timestamp });
+export const queryKeys = {
+  stats: () => ['stats', '24h'] as const,
+  linksStats: () => ['links', 'stats'] as const,
+  savedLinks: (params: SavedLinksParams) => ['links', 'list', params] as const,
+  tags: () => ['tags'] as const,
+  contributors: (limit: number, offset: number, timeframe: string) =>
+    ['contributors', limit, offset, timeframe] as const,
+  profile: (firebaseUid?: string | null) =>
+    firebaseUid
+      ? (['profile', 'firebase', firebaseUid] as const)
+      : (['profile', 'device', getContributorIdentity().deviceId] as const),
+};
 
-  if (isBrowser) {
-    try {
-      sessionStorage.setItem(`telecheck_cache:${key}`, JSON.stringify({ data, timestamp }));
-    } catch {
-      // Ignore sessionStorage write errors
-    }
-  }
-}
-
-export function getMyProfileCacheKey(firebaseUid?: string | null) {
-  return firebaseUid
-    ? `profile:firebase:${firebaseUid}`
-    : `profile:device:${getContributorIdentity().deviceId}`;
-}
-
-export function clearCache(prefix?: string) {
-  if (!prefix) {
-    cache.clear();
-    if (isBrowser) {
-      try {
-        for (let i = sessionStorage.length - 1; i >= 0; i--) {
-          const key = sessionStorage.key(i);
-          if (key?.startsWith('telecheck_cache:')) {
-            sessionStorage.removeItem(key);
-          }
-        }
-      } catch {}
-    }
-    return;
-  }
-
-  for (const key of cache.keys()) {
-    if (key.startsWith(prefix)) cache.delete(key);
-  }
-
-  if (isBrowser) {
-    try {
-      for (let i = sessionStorage.length - 1; i >= 0; i--) {
-        const key = sessionStorage.key(i);
-        if (key?.startsWith(`telecheck_cache:${prefix}`)) {
-          sessionStorage.removeItem(key);
-        }
-      }
-    } catch {}
+/** Mark cached data stale without refetching active queries. The next read refetches. */
+export function markStale(...scopes: CacheScope[]) {
+  const queryClient = getQueryClient();
+  for (const scope of scopes) {
+    void queryClient.invalidateQueries({ queryKey: [scope], refetchType: 'none' });
   }
 }
 
+/** Mark cached data stale and refetch any query that is currently on screen. */
+export function refreshData(...scopes: CacheScope[]) {
+  const queryClient = getQueryClient();
+  return Promise.all(scopes.map(scope => queryClient.invalidateQueries({ queryKey: [scope] })));
+}
+
+/** After a successful link check, cached lists and counters are out of date. */
+function afterLinksChecked() {
+  markStale('contributors', 'profile', 'links');
+  void refreshData('stats');
+}
 // ── Rate Limit Tracking ──
 let _lastRateLimitInfo: RateLimitInfo | null = null;
 
@@ -122,24 +93,15 @@ export function getLastRateLimitInfo(): RateLimitInfo | null {
 // --------------------------------------------
 // STATS
 // --------------------------------------------
-export const fetchStats = async (): Promise<StatsData> => {
-  const cacheKey = 'stats:24h';
-  const cached = getCached<StatsData>(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const response = await fetch(`${BASE_URL}/stats?period=24h`);
-    if (!response.ok) throw new Error('Failed to fetch stats');
-
-    const data = await response.json();
-    setCache(cacheKey, data);
-    return data;
-  } catch (error) {
-    console.error('Error fetching stats:', error);
-    return { total_checked: 0, valid_links: 0, invalid_links: 0 };
-  }
-};
-
+export const statsQueryOptions = () =>
+  queryOptions({
+    queryKey: queryKeys.stats(),
+    queryFn: async (): Promise<StatsData> => {
+      const response = await fetch(`${BASE_URL}/stats?period=24h`);
+      if (!response.ok) throw new Error(`Failed to fetch stats (HTTP ${response.status})`);
+      return response.json();
+    },
+  });
 // --------------------------------------------
 // SINGLE LINK CHECK
 // --------------------------------------------
@@ -184,10 +146,7 @@ export const checkSingleLink = async (link: string, authToken?: string | null): 
     }
 
     const data = await response.json();
-    clearCache('contributors:');
-    clearCache('profile:');
-    clearCache('links:');
-    clearCache('stats');
+    afterLinksChecked();
 
     return {
       link: cleanLink,
@@ -356,18 +315,12 @@ export const checkBulkLinks = async (
         }
       }
 
-      clearCache('contributors:');
-      clearCache('profile:');
-      clearCache('links:');
-      clearCache('stats');
+      afterLinksChecked();
       return results;
     }
 
     // ── Synchronous Flow ──
-    clearCache('contributors:');
-    clearCache('profile:');
-    clearCache('links:');
-    clearCache('stats');
+    afterLinksChecked();
 
     let apiResults: any[] = [];
 
@@ -470,10 +423,7 @@ export const validateSavedLinks = async ({
     }
 
     // After mutation, clear the links cache so we don't serve stale invalid links
-    clearCache('links:');
-    clearCache('contributors:');
-    clearCache('profile:');
-    clearCache('stats');
+    markStale('links', 'contributors', 'profile', 'stats');
 
     return await response.json();
   } catch (error) {
@@ -485,111 +435,71 @@ export const validateSavedLinks = async ({
 // --------------------------------------------
 // SAVED LINKS (with search)
 // --------------------------------------------
+export const linksStatsQueryOptions = () =>
+  queryOptions({
+    queryKey: queryKeys.linksStats(),
+    queryFn: async (): Promise<{ total: number; telegram: number; mega: number }> => {
+      const response = await fetch(`${BASE_URL}/links/stats`);
+      if (!response.ok) throw new Error(`Failed to fetch link stats (HTTP ${response.status})`);
+      return response.json();
+    },
+  });
 
-// Lightweight fetch just for tag counts — uses its own controller per call, never aborts siblings
-export const fetchTagCount = async (tag: string, user = ''): Promise<number> => {
-  const cacheKey = `links:1:0:telegram::${tag}:${user}`;
-  const cached = getCached<import('../types').StoredLinkResponse>(cacheKey);
-  if (cached) return cached.total ?? 0;
+export function normalizeSavedLinksParams(input: Partial<SavedLinksParams> = {}): SavedLinksParams {
+  return {
+    limit: input.limit ?? 50,
+    offset: input.offset ?? 0,
+    platform: input.platform && input.platform !== 'all' ? input.platform : 'all',
+    search: input.search ?? '',
+    user: input.user ?? '',
+    sortBy: input.sortBy ?? 'checked_at',
+    sortOrder: input.sortOrder ?? 'desc',
+  };
+}
 
-  try {
-    const params = new URLSearchParams({ platform: 'telegram', limit: '1', offset: '0' });
-    if (tag && tag !== 'All') params.set('tag', tag);
-    if (user) params.set('username', user);
+const requestSavedLinks = async (
+  params: SavedLinksParams,
+  signal?: AbortSignal
+): Promise<StoredLinkResponse> => {
+  const query = new URLSearchParams({
+    limit: String(params.limit),
+    offset: String(params.offset),
+  });
+  if (params.platform !== 'all') query.set('platform', params.platform);
+  if (params.search) query.set('search', params.search);
+  if (params.user) query.set('username', params.user);
+  query.set('sort_by', params.sortBy);
+  query.set('order', params.sortOrder);
 
-    const res = await fetch(`${BASE_URL}/links?${params.toString()}`, {
-      headers: getContributorHeaders(),
-    });
-    if (!res.ok) return 0;
-    const data = await res.json();
-    const result = { ...data, links: Array.isArray(data.links) ? data.links : [] };
-    setCache(cacheKey, result);
-    return result.total ?? 0;
-  } catch {
-    return 0;
-  }
+  const response = await fetch(`${BASE_URL}/links?${query.toString()}`, {
+    signal,
+    headers: getContributorHeaders(),
+  });
+  if (!response.ok) throw new Error(`Failed to fetch saved links (HTTP ${response.status})`);
+
+  const data = await response.json();
+  return { ...data, links: Array.isArray(data.links) ? data.links : [] };
 };
 
-export const fetchLinksStats = async (): Promise<{ total: number; telegram: number; mega: number } | null> => {
-  const cacheKey = 'links:stats';
-  const cached = getCached<{ total: number; telegram: number; mega: number }>(cacheKey);
-  if (cached) return cached;
-
-  try {
-    const response = await fetch(`${BASE_URL}/links/stats`);
-    if (!response.ok) return null;
-    const data = await response.json();
-    setCache(cacheKey, data);
-    return data;
-  } catch {
-    return null;
-  }
+export const savedLinksQueryOptions = (input?: Partial<SavedLinksParams>) => {
+  const params = normalizeSavedLinksParams(input);
+  return queryOptions({
+    queryKey: queryKeys.savedLinks(params),
+    queryFn: ({ signal }) => requestSavedLinks(params, signal),
+  });
 };
 
-export const fetchSavedLinks = async ({
-  limit = 50,
-  offset = 0,
-  platform = '',
-  search = '',
-  tag = '',
-  user = '',
-  sortBy = 'checked_at',
-  sortOrder = 'desc',
-  signal,
-}: {
-  limit?: number;
-  offset?: number;
-  platform?: string;
-  search?: string;
-  tag?: string;
-  user?: string;
-  sortBy?: 'checked_at' | 'id' | 'created_at';
-  sortOrder?: 'asc' | 'desc';
-  signal?: AbortSignal;
-}): Promise<import('../types').StoredLinkResponse | null> => {
+/** Imperative read through the shared query cache. Failures return an empty page and are not cached. */
+export const fetchSavedLinks = async (
+  input?: Partial<SavedLinksParams>
+): Promise<StoredLinkResponse> => {
+  const options = savedLinksQueryOptions(input);
   try {
-    const platformKey = platform && platform !== 'all' ? platform : 'all';
-    const cacheKey = `links:${limit}:${offset}:${platformKey}:${search}:${tag}:${user}:${sortBy}:${sortOrder}`;
-    const cached = getCached<import('../types').StoredLinkResponse>(cacheKey);
-    if (cached) return cached;
-
-    const params = new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset)
-    });
-
-    if (platform && platform !== 'all') params.set('platform', platform);
-    if (search) params.set('search', search);
-    if (tag && tag !== 'All') params.set('tag', tag);
-    if (user) params.set('username', user);
-    if (sortBy) params.set('sort_by', sortBy);
-    if (sortOrder) params.set('order', sortOrder);
-
-    const response = await fetch(
-      `${BASE_URL}/links?${params.toString()}`,
-      { signal, headers: getContributorHeaders() }
-    );
-
-    if (!response.ok) throw new Error('Failed to fetch saved links');
-
-    const data = await response.json();
-
-    const result = {
-      ...data,
-      links: Array.isArray(data.links) ? data.links : []
-    };
-
-    setCache(cacheKey, result);
-    return result;
-
-  } catch (error: any) {
-    if (error?.name === 'AbortError' || error?.code === 20 || error?.message?.includes('aborted')) {
-      // Silent cancel — return null so caller knows to skip state update
-      return null;
-    }
-
+    return await getQueryClient().fetchQuery(options);
+  } catch (error) {
     console.error('Error fetching saved links:', error);
-    return { total: 0, limit, offset, links: [] };
+    const params = normalizeSavedLinksParams(input);
+    return { total: 0, limit: params.limit, offset: params.offset, links: [] };
   }
 };
 
@@ -603,25 +513,22 @@ export const fetchContributors = async ({
 }: {
   limit?: number;
   offset?: number;
-  timeframe?: import('../types').LeaderboardTimeframe;
+  timeframe?: LeaderboardTimeframe;
 } = {}): Promise<ContributorsResponse> => {
   try {
-    const cacheKey = `contributors:${limit}:${offset}:${timeframe}`;
-    const cached = getCached<ContributorsResponse>(cacheKey);
-    if (cached) return cached;
-
-    const params = new URLSearchParams({
-      limit: String(limit),
-      offset: String(offset),
-      timeframe: String(timeframe)
+    return await getQueryClient().fetchQuery({
+      queryKey: queryKeys.contributors(limit, offset, timeframe),
+      queryFn: async (): Promise<ContributorsResponse> => {
+        const params = new URLSearchParams({
+          limit: String(limit),
+          offset: String(offset),
+          timeframe: String(timeframe)
+        });
+        const response = await fetch(`${BASE_URL}/contributors?${params.toString()}`);
+        if (!response.ok) throw new Error('Failed to fetch contributors');
+        return response.json();
+      },
     });
-
-    const response = await fetch(`${BASE_URL}/contributors?${params.toString()}`);
-    if (!response.ok) throw new Error('Failed to fetch contributors');
-
-    const data = await response.json();
-    setCache(cacheKey, data);
-    return data;
   } catch (error) {
     console.error('Error fetching contributors:', error);
     return { total: 0, limit, offset, timeframe, contributors: [] };
@@ -631,6 +538,65 @@ export const fetchContributors = async ({
 // --------------------------------------------
 // MY PROFILE
 // --------------------------------------------
+const EMPTY_PROFILE: MyProfileResponse = { username: null, links_added: 0, rank: null };
+
+// Guest and banned responses must not be served from cache: the next call refetches.
+const uncacheableProfiles = new WeakSet<object>();
+const uncacheable = (profile: MyProfileResponse) => {
+  uncacheableProfiles.add(profile);
+  return profile;
+};
+
+const requestMyProfile = async ({
+  authToken,
+  firebaseUid,
+}: {
+  authToken?: string | null;
+  firebaseUid?: string | null;
+}): Promise<MyProfileResponse> => {
+  const profileParams = appendContributorIdentity(new URLSearchParams());
+  const response = await fetch(`${BASE_URL}/contributors/me?${profileParams.toString()}`, {
+    headers: getContributorHeaders(undefined, authToken)
+  });
+
+  if (response.status === 403) {
+    const errData = await response.json().catch(() => ({}));
+    if (errData.banned || errData.status === 'suspended') {
+      const bannedProfile: MyProfileResponse = {
+        username: null,
+        links_added: 0,
+        rank: null,
+        is_banned: true,
+        banned: true,
+        status: 'suspended',
+        contact: errData.contact || '@saahiyo',
+      };
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('telecheck:banned', { detail: bannedProfile }));
+      }
+      return uncacheable(bannedProfile);
+    }
+  }
+
+  if (response.status === 401 || response.status === 404) {
+    // Normal guest/anonymous state when not signed in or no profile created yet
+    return uncacheable({ ...EMPTY_PROFILE });
+  }
+
+  if (!response.ok) throw new Error('Failed to fetch my profile');
+
+  const profile = await response.json() as MyProfileResponse;
+  if (profile.is_banned || profile.banned || profile.status === 'suspended') {
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('telecheck:banned', { detail: profile }));
+    }
+  }
+
+  // Browser storage represents only the pre-login, device-based identity.
+  // Never let it overwrite the profile selected by a verified Firebase UID.
+  return firebaseUid ? profile : rememberContributorProfile(profile);
+};
+
 export const fetchMyProfile = async ({
   authToken,
   firebaseUid,
@@ -638,80 +604,36 @@ export const fetchMyProfile = async ({
   authToken?: string | null;
   firebaseUid?: string | null;
 } = {}): Promise<MyProfileResponse> => {
-  const profileParams = appendContributorIdentity(new URLSearchParams());
-  const cacheKey = getMyProfileCacheKey(firebaseUid);
-  const cached = getCached<MyProfileResponse>(cacheKey);
-  if (cached) return cached;
-
+  const queryClient = getQueryClient();
+  const queryKey = queryKeys.profile(firebaseUid);
   try {
-    const response = await fetch(`${BASE_URL}/contributors/me?${profileParams.toString()}`, {
-      headers: getContributorHeaders(undefined, authToken)
+    const profile = await queryClient.fetchQuery({
+      queryKey,
+      queryFn: () => requestMyProfile({ authToken, firebaseUid }),
     });
-    
-    if (response.status === 403) {
-      const errData = await response.json().catch(() => ({}));
-      if (errData.banned || errData.status === 'suspended') {
-        const bannedProfile: MyProfileResponse = {
-          username: null,
-          links_added: 0,
-          rank: null,
-          is_banned: true,
-          banned: true,
-          status: 'suspended',
-          contact: errData.contact || '@saahiyo',
-        };
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('telecheck:banned', { detail: bannedProfile }));
-        }
-        return bannedProfile;
-      }
+    if (uncacheableProfiles.has(profile)) {
+      void queryClient.invalidateQueries({ queryKey, exact: true, refetchType: 'none' });
     }
-
-    if (response.status === 401 || response.status === 404) {
-      // Normal guest/anonymous state when not signed in or no profile created yet
-      return { username: null, links_added: 0, rank: null };
-    }
-
-    if (!response.ok) throw new Error('Failed to fetch my profile');
-
-    const profile = await response.json() as MyProfileResponse;
-    if (profile.is_banned || profile.banned || profile.status === 'suspended') {
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('telecheck:banned', { detail: profile }));
-      }
-    }
-
-    // Browser storage represents only the pre-login, device-based identity.
-    // Never let it overwrite the profile selected by a verified Firebase UID.
-    const data = firebaseUid ? profile : rememberContributorProfile(profile);
-    setCache(cacheKey, data);
-    return data;
+    return profile;
   } catch (error) {
     console.error('Error fetching my profile:', error);
-    return { username: null, links_added: 0, rank: null };
+    return { ...EMPTY_PROFILE };
   }
 };
 
 // --------------------------------------------
 // TAGS
 // --------------------------------------------
-export const fetchTags = async (): Promise<string[]> => {
-  const cacheKey = 'tags';
-  const cached = getCached<{tags: string[]}>(cacheKey);
-  if (cached) return cached.tags;
-
-  try {
-    const response = await fetch(`${BASE_URL}/tags`);
-    if (!response.ok) throw new Error('Failed to fetch tags');
-
-    const data = await response.json();
-    setCache(cacheKey, data);
-    return data.tags || [];
-  } catch (error) {
-    console.error('Error fetching tags:', error);
-    return [];
-  }
-};
+export const tagsQueryOptions = () =>
+  queryOptions({
+    queryKey: queryKeys.tags(),
+    queryFn: async (): Promise<string[]> => {
+      const response = await fetch(`${BASE_URL}/tags`);
+      if (!response.ok) throw new Error('Failed to fetch tags');
+      const data = await response.json();
+      return data.tags || [];
+    },
+  });
 
 export const updateLinkTags = async (url: string, tags: string[], authToken?: string | null): Promise<boolean> => {
   try {
@@ -720,13 +642,10 @@ export const updateLinkTags = async (url: string, tags: string[], authToken?: st
       headers: getContributorHeaders('application/json', authToken),
       body: JSON.stringify({ url, tags })
     });
-    
+
     if (!response.ok) throw new Error('Failed to update tags');
-    
-    // Clear links cache since data has changed
-    clearCache('links:');
-    clearCache('tags'); // Clear tags cache in case a new tag was added
-    
+
+    markStale('links', 'tags');
     return true;
   } catch (error) {
     console.error('Error updating link tags:', error);
@@ -747,7 +666,7 @@ export const createTag = async (name: string, authToken?: string | null): Promis
 
     if (!response.ok) throw new Error('Failed to create tag');
 
-    clearCache('tags');
+    markStale('tags');
     return true;
   } catch (error) {
     console.error('Error creating tag:', error);
@@ -768,8 +687,7 @@ export const deleteTag = async (name: string, authToken?: string | null): Promis
 
     if (!response.ok) throw new Error('Failed to delete tag');
 
-    clearCache('tags');
-    clearCache('links:');
+    markStale('tags', 'links');
     return true;
   } catch (error) {
     console.error('Error deleting tag:', error);

@@ -10,11 +10,12 @@
     "start": "next start"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.107.1",
     "@tanstack/react-virtual": "^3.13.24",
     "@vercel/analytics": "^1.6.1",
     "canvas-confetti": "^1.9.4",
     "cuelume": "^0.2.4",
-    "firebase": "^12.16.0",
+    "firebase": "^13.3.0",
     "lodash.debounce": "^4.0.8",
     "lucide-react": "^0.555.0",
     "motion": "^12.38.0",
@@ -35,5 +36,8 @@
     "postcss": "^8.5.6",
     "tailwindcss": "^4.1.17",
     "typescript": "~5.8.2"
+  },
+  "overrides": {
+    "@grpc/grpc-js": "1.14.7"
   }
 }

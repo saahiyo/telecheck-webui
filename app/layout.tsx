@@ -5,6 +5,7 @@ import './globals.css';
 import AppLayout from '@/components/AppLayout';
 import SWRegistration from '@/components/SWRegistration';
 import { AuthProvider } from '@/contexts/AuthContext';
+import QueryProvider from '@/components/QueryProvider';
 
 const themeInitScript = `
   (() => {
@@ -145,11 +146,13 @@ export default function RootLayout({
           dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
         />
         <SWRegistration />
-        <AuthProvider>
-          <AppLayout>
-            {children}
-          </AppLayout>
-        </AuthProvider>
+        <QueryProvider>
+          <AuthProvider>
+            <AppLayout>
+              {children}
+            </AppLayout>
+          </AuthProvider>
+        </QueryProvider>
         <Analytics />
       </body>
     </html>

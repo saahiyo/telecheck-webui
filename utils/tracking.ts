@@ -71,10 +71,9 @@ export const trackSearchQuery = (query: string, resultCount: number) => {
   });
 };
 
-export const trackFilterChange = (filter: string, tag?: string) => {
+export const trackFilterChange = (filter: string) => {
   trackEvent("saved_links_filtered", {
-    filter,
-    tag_filter: tag || 'all'
+    filter
   });
 };
 

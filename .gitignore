@@ -30,3 +30,6 @@ tsconfig.tsbuildinfo
 project_loc.txt
 scripts/test-poll.js
 
+
+# Python virtualenv
+.venv

@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { motion } from 'motion/react';
-import { fetchStats } from '../services/api';
-import { StatsData } from '../types';
+import { statsQueryOptions } from '../services/api';
 import { Activity, CheckCircle2, XCircle } from 'lucide-react';
 
 interface StatsWidgetProps {
@@ -27,29 +27,24 @@ const StatCard = React.memo(({ icon: Icon, label, value, index }: { icon: any, l
 
 StatCard.displayName = 'StatCard';
 
-const StatsWidget: React.FC<StatsWidgetProps> = ({ refreshTrigger = 0 }) => {
-  const [stats, setStats] = useState<StatsData | null>(null);
+const StatsWidget: React.FC<StatsWidgetProps> = () => {
+  // Polls every 30s. TanStack Query pauses polling while the tab is hidden or
+  // the browser is offline, keeps the last good data on a failed refetch, and
+  // refetches when api.ts invalidates 'stats' after a link check.
+  const { data: stats } = useQuery({
+    ...statsQueryOptions(),
+    refetchInterval: 30000,
+    refetchIntervalInBackground: false,
+  });
+
   const totalProcessed =
     (stats?.total_checked && stats.total_checked > 0)
       ? stats.total_checked
-      : (stats?.total && stats.total > 0)
-        ? stats.total
-        : (stats?.valid_links ?? stats?.valid ?? 0) + (stats?.invalid_links ?? stats?.invalid ?? 0);
-
-  useEffect(() => {
-    const loadStats = async () => {
-      try {
-        const data = await fetchStats();
-        setStats(data);
-      } catch (e) {
-        console.error("Failed to load stats", e);
-      }
-    };
-    loadStats();
-    // Refresh stats every 30 seconds
-    const interval = setInterval(loadStats, 30000);
-    return () => clearInterval(interval);
-  }, [refreshTrigger]);
+      : (stats?.totalChecks && stats.totalChecks > 0)
+        ? stats.totalChecks
+        : (stats?.total && stats.total > 0)
+          ? stats.total
+          : (stats?.valid_links ?? stats?.valid ?? 0) + (stats?.invalid_links ?? stats?.invalid ?? 0);
 
   return (
     <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 w-full">

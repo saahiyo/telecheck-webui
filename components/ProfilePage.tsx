@@ -14,7 +14,7 @@ import { toast } from 'sonner';
 import {
   fetchMyProfile,
   fetchContributors,
-  clearCache,
+  markStale,
 } from '@/services/api';
 import { getContributorIdentity } from '@/utils/contributorIdentity';
 import { getResults } from '@/utils/db';
@@ -292,8 +292,7 @@ export default function ProfilePage() {
   };
 
   const handleRefresh = () => {
-    clearCache('profile:');
-    clearCache('contributors:');
+    markStale('profile', 'contributors');
     loadProfile();
   };
 

@@ -8,7 +8,7 @@ import {
   signOut as firebaseSignOut
 } from 'firebase/auth';
 import { getFirebaseAuth, getGoogleProvider, isFirebaseConfigured } from '@/lib/firebase';
-import { clearCache, fetchMyProfile } from '@/services/api';
+import { markStale, fetchMyProfile } from '@/services/api';
 
 export interface AuthContextType {
   user: User | null;
@@ -69,7 +69,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           setLoading(false);
 
           // Claim the legacy contributor in the background without blocking auth state readiness
-          clearCache('profile:');
+          markStale('profile');
           void fetchMyProfile({ authToken: token, firebaseUid: currentUser.uid });
         } catch (error: any) {
           console.error('Failed to get ID token:', error.message);

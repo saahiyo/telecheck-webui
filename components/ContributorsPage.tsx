@@ -3,7 +3,8 @@ import { createPortal } from 'react-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { Loader2, Users, Trophy, Medal, Award, Activity, Search, RefreshCw, X, ChevronLeft, ChevronRight, Hash, Calendar, Sparkles, Clock, ExternalLink, ArrowUp, ArrowDown } from 'lucide-react';
 import debounce from 'lodash.debounce';
-import { clearCache, fetchContributors, fetchMyProfile, getCached, getMyProfileCacheKey, fetchSavedLinks } from '../services/api';
+import { markStale, fetchContributors, fetchMyProfile, queryKeys, fetchSavedLinks } from '../services/api';
+import { getQueryClient } from '../lib/queryClient';
 import { useRouter } from 'next/navigation';
 import { DotmSquare5 } from '@/components/ui/dotm-square-5';
 import { Contributor, MyProfileResponse, ContributorsResponse, StoredLink, LeaderboardTimeframe } from '../types';
@@ -29,8 +30,8 @@ function formatShortDate(dateValue?: string) {
 const ContributorsPage: React.FC<ContributorsPageProps> = () => {
   const { user, getIdToken } = useAuth();
   const [timeframe, setTimeframe] = useState<LeaderboardTimeframe>('all');
-  const initialContribCache = getCached<ContributorsResponse>(`contributors:${PAGE_SIZE}:0:all`);
-  const initialProfileCache = getCached<MyProfileResponse>(getMyProfileCacheKey());
+  const initialContribCache = getQueryClient().getQueryData<ContributorsResponse>(queryKeys.contributors(PAGE_SIZE, 0, 'all'));
+  const initialProfileCache = getQueryClient().getQueryData<MyProfileResponse>(queryKeys.profile());
   const router = useRouter();
 
   const [contributors, setContributors] = useState<Contributor[]>(initialContribCache?.contributors || []);
@@ -282,8 +283,7 @@ const ContributorsPage: React.FC<ContributorsPageProps> = () => {
   }, [selectedContributor]);
 
   const handleRefresh = async () => {
-    clearCache('contributors:');
-    clearCache('profile:');
+    markStale('contributors', 'profile');
     setIsLoading(true);
     await loadData(page, timeframe);
   };

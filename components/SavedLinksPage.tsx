@@ -5,7 +5,8 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { DotmSquare5 } from '@/components/ui/dotm-square-5';
 import debounce from 'lodash.debounce';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { fetchSavedLinks, validateSavedLinks, getCached, fetchTags, fetchMyProfile, createTag, deleteTag, fetchLinksStats } from '../services/api';
+import { useQuery, useQueryClient, keepPreviousData } from '@tanstack/react-query';
+import { validateSavedLinks, fetchMyProfile, createTag, deleteTag, savedLinksQueryOptions, linksStatsQueryOptions, tagsQueryOptions, queryKeys, refreshData } from '../services/api';
 import { useAuth } from '@/hooks/useAuth';
 import { StoredLink, LinkResult, StoredLinkResponse, MyProfileResponse } from '../types';
 import { DEFAULT_TAGS } from '../utils/helpers';
@@ -120,32 +121,54 @@ function sortSavedLinks(sourceLinks: StoredLink[], savedSort: SavedSort, randomS
   });
 }
 
+const EMPTY_LINKS: StoredLink[] = [];
+
 const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProps>(function SavedLinksPage({ searchInputRef }, ref) {
   const { user, getIdToken } = useAuth();
   const PAGE_SIZE = 100;
   
-  // Synchronous cache read for instant mount
-  const initialCache = getCached<StoredLinkResponse>(`links:${PAGE_SIZE}:0:all::::checked_at:desc`);
-  
-  const [links, setLinks] = useState<StoredLink[]>(initialCache?.links || []);
-  const [isLoading, setIsLoading] = useState(!initialCache);
-  const [isSearching, setIsSearching] = useState(false);
+  const queryClient = useQueryClient();
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const userParam = searchParams.get('user') || '';
+
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [isValidating, setIsValidating] = useState(false);
   const [validationProgress, setValidationProgress] = useState({ current: 0, total: 0 });
-  const [total, setTotal] = useState(initialCache?.total || 0);
   const [page, setPage] = useState(1);
   const [searchQuery, setSearchQuery] = useState('');
   const [debouncedSearchQuery, setDebouncedSearchQuery] = useState('');
   const [savedFilter, setSavedFilter] = useState<SavedFilter>('all');
   const [savedSort, setSavedSort] = useState<SavedSort>('recently-updated');
   const [platformFilter, setPlatformFilter] = useState<PlatformFilter>('all');
-  const [platformStats, setPlatformStats] = useState<{ total: number; telegram: number; mega: number } | null>(null);
   const [profile, setProfile] = useState<MyProfileResponse | null>(null);
   const [deletedLinkKeys, setDeletedLinkKeys] = useState<Set<string>>(() => new Set());
-  const PREDEFINED_TAGS = DEFAULT_TAGS;
-  const [availableTags, setAvailableTags] = useState<string[]>(PREDEFINED_TAGS);
-  const [selectedTag, setSelectedTag] = useState<string>('All');
   const [randomSeed, setRandomSeed] = useState(() => Date.now());
+
+  // Saved links page. keepPreviousData keeps the old cards on screen while the
+  // next page, search, or filter loads.
+  const linksQuery = useQuery({
+    ...savedLinksQueryOptions({
+      limit: PAGE_SIZE,
+      offset: (page - 1) * PAGE_SIZE,
+      platform: platformFilter,
+      search: debouncedSearchQuery,
+      user: userParam,
+      sortBy: savedSort === 'recently-added' ? 'id' : 'checked_at',
+      sortOrder: 'desc',
+    }),
+    placeholderData: keepPreviousData,
+  });
+  const links = linksQuery.data?.links ?? EMPTY_LINKS;
+  const total = linksQuery.data?.total ?? 0;
+  // Full-page spinner only when there is nothing to show yet, or on manual refresh.
+  const isLoading = linksQuery.isPending || isRefreshing;
+  const isSearching = searchQuery !== debouncedSearchQuery || linksQuery.isPlaceholderData;
+
+  const { data: platformStats } = useQuery(linksStatsQueryOptions());
+
+  const { data: remoteTags } = useQuery(tagsQueryOptions());
+  const availableTags = remoteTags && remoteTags.length > 0 ? remoteTags : DEFAULT_TAGS;
 
   const [isCreatingTag, setIsCreatingTag] = useState(false);
   const [deletingTag, setDeletingTag] = useState<string | null>(null);
@@ -217,14 +240,9 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
   const [scrollJumpTarget, setScrollJumpTarget] = useState<'top' | 'bottom'>('bottom');
   const [scrollJumpContext, setScrollJumpContext] = useState<'container' | 'window'>('window');
   const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
-  const searchParams = useSearchParams();
-  const router = useRouter();
-  const userParam = searchParams.get('user') || '';
-  
   const [filterDropdownOpen, setFilterDropdownOpen] = useState(false);
   const filterDropdownRef = useRef<HTMLDivElement | null>(null);
   const resultsScrollRef = useRef<HTMLDivElement | null>(null);
-  const hasDataRef = useRef(false);
   const linksLengthRef = useRef(links.length);
   useEffect(() => {
     linksLengthRef.current = links.length;
@@ -264,7 +282,6 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
   const handleSearchChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
     setSearchQuery(value);            // Instant UI update
-    setIsSearching(true);             // Show inline spinner immediately
     debouncedSetSearch(value);        // Delayed API call
   };
 
@@ -272,93 +289,32 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
     debouncedSetSearch.cancel();
     setSearchQuery('');
     setDebouncedSearchQuery('');
-    setIsSearching(false);
     setPage(1);
   };
 
-  const loadLinks = useCallback(async (
-    currentPage: number,
-    search: string,
-    tag: string,
-    user: string,
-    platform: PlatformFilter,
-    sort: SavedSort
-  ) => {
-    // Only show full-page spinner if it's initial load (no data), otherwise keep cards visible
-    if (!hasDataRef.current) setIsLoading(true);
-    try {
-      const offset = (currentPage - 1) * PAGE_SIZE;
-      const sortBy = sort === 'recently-added' ? 'id' : 'checked_at';
-      const data = await fetchSavedLinks({
-        limit: PAGE_SIZE,
-        offset,
-        platform,
-        search,
-        tag,
-        user,
-        sortBy,
-        sortOrder: 'desc'
-      });
-
-      // If request was aborted (null), skip state update to avoid wiping current data
-      if (data === null) return;
-
-      setLinks(data.links || []);
-      setTotal(data.total || 0);
-      hasDataRef.current = (data.links?.length ?? 0) > 0;
-
-      if (currentPage > 1 && (!data.links || data.links.length === 0) && (data.total || 0) > 0) {
-        const lastPage = Math.ceil(data.total / PAGE_SIZE);
-        if (lastPage < currentPage) {
-          setPage(Math.max(1, lastPage));
-        }
-      }
-    } catch (error) {
-      toast.error('Failed to load saved links from database.');
-    } finally {
-      setIsLoading(false);
-      setIsSearching(false);
-    }
-  }, []);
-
   useEffect(() => {
-    loadLinks(page, debouncedSearchQuery, selectedTag, userParam, platformFilter, savedSort);
-  }, [page, debouncedSearchQuery, selectedTag, userParam, platformFilter, savedSort, loadLinks]);
+    if (linksQuery.isError) toast.error('Failed to load saved links from database.');
+  }, [linksQuery.isError, linksQuery.errorUpdatedAt]);
 
+  // If the current page no longer exists (e.g. links were removed), fall back to the last page.
   useEffect(() => {
-    let active = true;
-    async function loadStats() {
-      try {
-        const stats = await fetchLinksStats();
-        if (active && stats) setPlatformStats(stats);
-      } catch {}
+    const data = linksQuery.data;
+    if (!data || linksQuery.isPlaceholderData) return;
+    if (page > 1 && data.links.length === 0 && data.total > 0) {
+      const lastPage = Math.ceil(data.total / PAGE_SIZE);
+      if (lastPage < page) setPage(Math.max(1, lastPage));
     }
-    loadStats();
-    return () => { active = false; };
-  }, []);
-
-  useEffect(() => {
-    let active = true;
-    async function loadDynamicTags() {
-      try {
-        const tags = await fetchTags();
-        const resolved = (tags && tags.length > 0) ? tags : DEFAULT_TAGS;
-        if (active) setAvailableTags(resolved);
-      } catch {
-        if (active) setAvailableTags(DEFAULT_TAGS);
-      }
-    }
-    loadDynamicTags();
-    return () => { active = false; };
-  }, []);
+  }, [linksQuery.data, linksQuery.isPlaceholderData, page]);
 
   const handleRefresh = async () => {
-    setIsLoading(true);
+    setIsRefreshing(true);
     trackLinksRefresh(links.length);
-    fetchLinksStats().then(s => s && setPlatformStats(s)).catch(() => {});
-    await loadLinks(page, debouncedSearchQuery, selectedTag, userParam, platformFilter, savedSort);
+    try {
+      await refreshData('links');
+    } finally {
+      setIsRefreshing(false);
+    }
   };
-
   const handleSortChange = (nextSort: SavedSort) => {
     if (nextSort === 'random') {
       setRandomSeed(Date.now());
@@ -371,7 +327,7 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
 
   const handleFilterChange = (nextFilter: SavedFilter) => {
     setSavedFilter(nextFilter);
-    trackFilterChange(nextFilter, selectedTag);
+    trackFilterChange(nextFilter);
   };
 
 
@@ -418,8 +374,7 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
       }
       
       toast.success(`Validation complete! Kept ${kept} links, removed ${deleted} expired.`, { id: toastId });
-      fetchLinksStats().then(s => s && setPlatformStats(s)).catch(() => {});
-      await loadLinks(page, debouncedSearchQuery, selectedTag, userParam, platformFilter, savedSort);
+      await refreshData('links');
     } catch (error: any) {
       toast.error(error?.message || 'An error occurred during validation.', { id: toastId });
     } finally {
@@ -473,8 +428,7 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
 
       playSound('success', { emphasis: 'strong' });
       toast.success(`Page validated! Kept ${kept} links, removed ${deleted} expired.`, { id: toastId });
-      fetchLinksStats().then(s => s && setPlatformStats(s)).catch(() => {});
-      await loadLinks(page, debouncedSearchQuery, selectedTag, userParam, platformFilter, savedSort);
+      await refreshData('links');
     } catch (error: any) {
       playSound('error');
       toast.error(error?.message || 'An error occurred during page validation.', { id: toastId });
@@ -594,11 +548,10 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
   const savedLinksSummary = (() => {
     const platformLabel = platformFilter === 'mega' ? 'MEGA' : platformFilter === 'telegram' ? 'Telegram' : '';
     const platformStr = platformLabel ? `[${platformLabel}]` : '';
-    if (debouncedSearchQuery || selectedTag !== 'All' || userParam || platformLabel) {
+    if (debouncedSearchQuery || userParam || platformLabel) {
       const queryStr = debouncedSearchQuery ? `"${debouncedSearchQuery}"` : '';
-      const tagStr = selectedTag !== 'All' ? `[${selectedTag}]` : '';
       const userStr = userParam ? `@${userParam}` : '';
-      return `${filteredLinks.length} results ${platformStr} ${queryStr} ${tagStr} ${userStr} · ${displayTotal} matched`.replace(/\s+/g, ' ');
+      return `${filteredLinks.length} results ${platformStr} ${queryStr} ${userStr} · ${displayTotal} matched`.replace(/\s+/g, ' ');
     }
     if (savedFilter !== 'all') {
       return `${filteredLinks.length} filtered · ${filteredLinks.length} loaded · ${displayTotal} total`;
@@ -939,37 +892,34 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
       ) : links.length === 0 && !isLoading ? (
         <div className="flex-1 flex flex-col items-center justify-center text-center p-8 border border-dashed border-gray-200 dark:border-[#333] rounded-xl bg-gray-50/50 dark:bg-[#111]/50">
           <div className="w-14 h-14 bg-white dark:bg-black border border-gray-100 dark:border-[#333] rounded-full flex items-center justify-center mb-4 shadow-sm">
-            {(debouncedSearchQuery || selectedTag !== 'All') ? (
+            {debouncedSearchQuery ? (
               <Search size={24} className="text-gray-300 dark:text-gray-600" />
             ) : (
               <Layers size={24} className="text-gray-300 dark:text-gray-600" />
             )}
           </div>
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-1.5">
-            {(debouncedSearchQuery || selectedTag !== 'All') ? 'No Matches Found' : 'No Links Found'}
+            {debouncedSearchQuery ? 'No Matches Found' : 'No Links Found'}
           </h3>
           <p className="text-xs text-gray-500 dark:text-gray-400 max-w-sm leading-relaxed">
             {debouncedSearchQuery
               ? `No results found for "${debouncedSearchQuery}". Try a different search term.`
-              : selectedTag !== 'All'
-                ? `No links tagged as "${selectedTag}". Try selecting a different tag.`
-                : platformFilter !== 'all'
-                  ? `No links found for ${platformFilter.toUpperCase()}. Try switching platform.`
-                  : userParam
-                    ? `User @${userParam} hasn't added any links matching this filter.`
-                    : 'There are no valid links returned from the database.'}
+              : platformFilter !== 'all'
+                ? `No links found for ${platformFilter.toUpperCase()}. Try switching platform.`
+                : userParam
+                  ? `User @${userParam} hasn't added any links matching this filter.`
+                  : 'There are no valid links returned from the database.'}
           </p>
           <button 
             onClick={() => {
               handleClearSearch();
-              setSelectedTag('All');
               setSavedFilter('all');
               setPlatformFilter('all');
               router.push('/saved');
             }}
             className="mt-6 text-xs font-medium bg-white dark:bg-black border border-gray-200 dark:border-[#333] hover:bg-gray-50 dark:hover:bg-[#111] text-black dark:text-white transition-colors px-4 py-2 rounded-md"
           >
-            {(debouncedSearchQuery || selectedTag !== 'All' || platformFilter !== 'all' || userParam) ? 'Clear Filters' : 'Refresh Database'}
+            {(debouncedSearchQuery || platformFilter !== 'all' || userParam) ? 'Clear Filters' : 'Refresh Database'}
           </button>
         </div>
       ) : filteredLinks.length === 0 ? (
@@ -1143,7 +1093,7 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
                                 setIsCreatingTag(true);
                                 const ok = await createTag(name, authToken);
                                 setIsCreatingTag(false);
-                                if (ok) { setAvailableTags(prev => [...prev, name]); toast.success(`Tag "${name}" created`); }
+                                if (ok) { queryClient.setQueryData<string[]>(queryKeys.tags(), [...availableTags, name]); toast.success(`Tag "${name}" created`); }
                                 else toast.error('Failed to create tag');
                               }}
                               onDeleteTag={async (name) => {
@@ -1152,7 +1102,7 @@ const SavedLinksPage = React.forwardRef<SavedLinksPageHandle, SavedLinksPageProp
                                 setDeletingTag(name);
                                 const ok = await deleteTag(name, authToken);
                                 setDeletingTag(null);
-                                if (ok) { setAvailableTags(prev => prev.filter(t => t !== name)); if (selectedTag === name) setSelectedTag('All'); toast.success(`Tag "${name}" deleted`); }
+                                if (ok) { queryClient.setQueryData<string[]>(queryKeys.tags(), availableTags.filter(t => t !== name)); toast.success(`Tag "${name}" deleted`); }
                                 else toast.error('Failed to delete tag');
                               }}
                               onDelete={handleDeleteLink}
