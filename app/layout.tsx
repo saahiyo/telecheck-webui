@@ -164,6 +164,13 @@ export default function RootLayout({
           data-respect-gpc="false"
           data-respect-dnt="false"
         />
+        {/* Umami via same-origin proxy (script + /u/api/send) for Brave Shields. */}
+        <script
+          defer
+          src="/umami.js"
+          data-website-id="ec003548-d07a-46e1-a206-01758e1fb419"
+          data-host-url="https://telecheck-pro.vercel.app/u"
+        />
       </body>
     </html>
   );

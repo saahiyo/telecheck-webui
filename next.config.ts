@@ -17,6 +17,14 @@ const nextConfig: NextConfig = {
         source: '/oa-collect/:path*',
         destination: 'https://analytics-collect.ship.biz.id/:path*',
       },
+      {
+        source: '/umami.js',
+        destination: 'https://umami.ship.biz.id/script.js',
+      },
+      {
+        source: '/u/api/send',
+        destination: 'https://umami.ship.biz.id/api/send',
+      },
     ];
   },
   async headers() {
