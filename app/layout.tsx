@@ -154,6 +154,13 @@ export default function RootLayout({
           </AuthProvider>
         </QueryProvider>
         <Analytics />
+      
+        <Script
+          src="https://analytics-collect.ship.biz.id/oa.js"
+          data-key="oa_pk_aQgUYQTT02mgwR_n3UycCU3VQQZnLbYS"
+          data-collector="https://analytics-collect.ship.biz.id"
+          strategy="afterInteractive"
+        />
       </body>
     </html>
   );
