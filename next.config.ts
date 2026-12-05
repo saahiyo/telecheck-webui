@@ -6,6 +6,19 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ['http://localhost:3000', '172.29.96.1'],
   devIndicators: false,
   turbopack: {},
+  async rewrites() {
+    // First-party proxy so Brave Shields don't block third-party analytics hosts.
+    return [
+      {
+        source: '/oa.js',
+        destination: 'https://analytics-collect.ship.biz.id/oa.js',
+      },
+      {
+        source: '/oa-collect/:path*',
+        destination: 'https://analytics-collect.ship.biz.id/:path*',
+      },
+    ];
+  },
   async headers() {
     return [
       {

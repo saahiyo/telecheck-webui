@@ -154,14 +154,15 @@ export default function RootLayout({
           </AuthProvider>
         </QueryProvider>
         <Analytics />
-      
-        <Script
-          src="https://analytics-collect.ship.biz.id/oa.js"
+        {/* Native script (not next/script) so data-* attrs reach the DOM; same-origin
+            proxy so Brave Shields don't treat the collector as a third-party tracker. */}
+        <script
+          defer
+          src="/oa.js"
           data-key="oa_pk_aQgUYQTT02mgwR_n3UycCU3VQQZnLbYS"
-          data-collector="https://analytics-collect.ship.biz.id"
+          data-collector="https://telecheck-pro.vercel.app/oa-collect"
           data-respect-gpc="false"
           data-respect-dnt="false"
-          strategy="afterInteractive"
         />
       </body>
     </html>
