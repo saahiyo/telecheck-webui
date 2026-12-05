@@ -159,6 +159,8 @@ export default function RootLayout({
           src="https://analytics-collect.ship.biz.id/oa.js"
           data-key="oa_pk_aQgUYQTT02mgwR_n3UycCU3VQQZnLbYS"
           data-collector="https://analytics-collect.ship.biz.id"
+          data-respect-gpc="false"
+          data-respect-dnt="false"
           strategy="afterInteractive"
         />
       </body>
